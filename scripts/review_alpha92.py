@@ -27,7 +27,7 @@ check('Folder deletion falls back to parent', 'rebaseLibraryFolder(folderPath, L
 check('Audio filters exist', 'BOOKS, PDF, TXT, AUDIO' in ui and 'WastelandLibraryFilter.AUDIO -> "Аудио"' in ui)
 check('AUDIO excludes textual books', 'WastelandLibraryFilter.AUDIO -> false' in ui)
 check('AUDIO includes only audio entries', '(wastelandFilter == WastelandLibraryFilter.ALL || wastelandFilter == WastelandLibraryFilter.AUDIO)' in ui)
-check('Audio-only folders contribute to navigation', 'folders + audiobooks.entries.map { it.folderPath }' in ui)
+check('Audio-only folders contribute to navigation', 'folders + audiobooks.entries.flatMap { it.paths }' in ui)
 check('Both shell menus open the shared selection actions', ui.count('LibrarySelectionActionsMenu(onClick = { selectionActionsVisible = true })') == 2 and 'createSelectedFolderParent = destinationFolder' in ui)
 check('Selection action requires books or folders', 'if (selectionActionsVisible && selectedCount > 0) {' in ui and 'val selectedCount = selectedBookIds.size + selectedFolderPaths.size' in ui)
 check('Selection create failure keeps selection', 'if (created != null) {' in ui and 'selectedBookIds = emptySet()' in ui)

@@ -106,7 +106,23 @@ class LibraryContextMenuTest(private val theme: String, private val view: Librar
         compose.runOnIdle { assertEquals(1, requests) }
     }
 
+    @Test fun audioFilterUsesItsOwnRefreshAndOpensFolderManagement() {
+        val folder = io.fluxreader.app.audio.AudioFolder("content://example/tree/audio", "Аудио", "Аудио")
+        var requests = 0
+        showLibrary(audio = AudiobookState(folders = listOf(folder)), onRefreshAudio = { requests++ })
+        compose.onNodeWithText("Аудио", ignoreCase = true).performClick()
+        compose.onNodeWithContentDescription("Обновить папки аудиокниг").performClick()
+        compose.runOnIdle { assertEquals(1, requests) }
+        compose.onNodeWithText("Папки").performClick()
+        compose.onNodeWithText("Папки аудиокниг").assertIsDisplayed()
+        compose.onNodeWithText("Добавить папку").assertIsDisplayed()
+        compose.onNodeWithText("Обновить все").performClick()
+        compose.runOnIdle { assertEquals(2, requests) }
+    }
+
     private fun showLibrary(
+        audio: AudiobookState = AudiobookState(),
+        onRefreshAudio: () -> Unit = {},
         mainFolder: MainFolder? = null,
         onRefresh: () -> Unit = {},
         onCreate: (String, String) -> Unit = { _, _ -> },
@@ -129,7 +145,7 @@ class LibraryContextMenuTest(private val theme: String, private val view: Librar
                     books = listOf(book("one", "Роман один"), book("two", "Роман два")),
                     folders = if (folderFixture) listOf("Книги/Фэнтези/Серия один/Вложенная", "Книги/Фэнтези/Серия два")
                         else listOf("Книги/Фэнтези"), currentFolder = "Книги/Фэнтези", onFolderChanged = {},
-                    audiobooks = AudiobookState(), onImportAudio = { _, _ -> }, onPlayAudio = {}, onMoveAudio = { _, _ -> }, onRemoveAudio = {},
+                    audiobooks = audio, onRefreshAudioFolders = onRefreshAudio, onImportAudio = { _, _ -> }, onPlayAudio = {}, onMoveAudio = { _, _ -> }, onRemoveAudio = {},
                     settings = settings, importState = ImportUiState(), onCancelImport = {}, onImport = { _, _ -> }, onImportFolder = { _, _ -> },
                     mainFolder = mainFolder, onRefreshMainFolder = onRefresh,
                     onOpen = {}, onSpeed = {}, onDelete = {}, onDeleteBooks = onDeleteBooks, onCopyBook = { _, _ -> }, onCopyBooks = { _, _ -> },

@@ -2,7 +2,17 @@ package io.fluxreader.app.ui
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import android.net.Uri
+import androidx.core.net.toUri
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.FastForward
+import androidx.compose.material.icons.filled.FastRewind
+import androidx.compose.runtime.saveable.rememberSaveable
+import io.fluxreader.app.audio.AudiobookCatalog
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -54,27 +64,38 @@ import io.fluxreader.app.data.useWastelandDesign
 @Composable
 fun AudiobooksScreen(viewModel: AppViewModel, settings: ReaderSettings, onBack: () -> Unit) {
     val state by viewModel.audiobooks.collectAsState()
+    val importState by viewModel.importState.collectAsState()
+    var foldersVisible by rememberSaveable { mutableStateOf(false) }
+    AudioFoldersDialog(foldersVisible, state, importState.active, { viewModel.addAudioFolder(it, "") },
+        viewModel::refreshAudioFolders, viewModel::stopUpdatingAudioFolder, { foldersVisible = false })
     val experimental = settings.useWastelandDesign || settings.useCyberpunkDesign
     var deletingId by remember { mutableStateOf<String?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) viewModel.importAudiobooks(uris)
     }
     val importFiles = { picker.launch(arrayOf("*/*")) }
+    val actions: @Composable () -> Unit = {
+        IconButton(onClick = { foldersVisible = true }, enabled = !importState.active) {
+            Icon(Icons.Default.FolderOpen, "Папки аудиокниг")
+        }
+        IconButton(onClick = importFiles, enabled = !importState.active) {
+            Icon(Icons.Default.Add, contentDescription = "Добавить аудиокнигу")
+        }
+    }
     val header: @Composable () -> Unit = {
         if (experimental) {
             ExperimentalTopBar(title = "Аудиокниги", subtitle = "Файлов: ${state.entries.size}",
                 navigation = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Назад") } },
-                actions = { IconButton(onClick = importFiles) { Icon(Icons.Default.Add, contentDescription = "Добавить аудиокнигу") } })
+                actions = { actions() })
         } else {
-            TopAppBar(title = { Text("Аудиокниги") }, navigationIcon = {
+            TopAppBar(title = { Text("Аудиокниги", maxLines = 1, overflow = TextOverflow.Ellipsis) }, navigationIcon = {
                 IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Назад") }
-            }, actions = {
-                IconButton(onClick = importFiles) { Icon(Icons.Default.Add, contentDescription = "Добавить аудиокнигу") }
-            })
+            }, actions = { actions() })
         }
     }
     val page: @Composable (Modifier) -> Unit = { contentModifier ->
         Column(contentModifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (importState.active) ImportProgressCard(importState, viewModel::cancelImport, Modifier.fillMaxWidth().padding(8.dp))
             if (state.entries.isEmpty()) {
                 Column(Modifier.weight(1f).fillMaxWidth().padding(24.dp),
                     verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
@@ -82,6 +103,7 @@ fun AudiobooksScreen(viewModel: AppViewModel, settings: ReaderSettings, onBack: 
                     Text("Здесь будут ваши аудиокниги")
                     Text("MP3, M4B, M4A, WAV и другие.", style = MaterialTheme.typography.bodySmall)
                     Button(onClick = importFiles) { Text("Добавить аудиокниги") }
+                    TextButton(onClick = { foldersVisible = true }) { Text("Выбрать папку") }
                 }
             } else {
                 LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -93,7 +115,15 @@ fun AudiobooksScreen(viewModel: AppViewModel, settings: ReaderSettings, onBack: 
                                 Column(Modifier.weight(1f)) {
                                     Text(entry.name, maxLines = 2, overflow = TextOverflow.Ellipsis,
                                         color = if (state.activeId == entry.id) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
-                                    Text("${clock(entry.positionMs)} / ${clock(entry.durationMs)}", style = MaterialTheme.typography.labelSmall)
+                                    val detail = when {
+                                        entry.missing -> "Недоступно · ${audioClock(entry.positionMs)}"
+                                        entry.durationMs > 0L -> "${audioClock(entry.positionMs)} / ${audioClock(entry.durationMs)}"
+                                        else -> entry.name.substringAfterLast('.').uppercase()
+                                    }
+                                    Text(listOf(entry.folderPath, detail).filter { it.isNotBlank() }.joinToString(" · "),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (entry.missing) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+
                                 }
                                 IconButton(onClick = { deletingId = entry.id }) {
                                     Icon(Icons.Default.DeleteOutline, contentDescription = "Убрать из аудиобиблиотеки")
@@ -108,7 +138,7 @@ fun AudiobooksScreen(viewModel: AppViewModel, settings: ReaderSettings, onBack: 
             state.error?.let { Text(it, modifier = Modifier.padding(horizontal = 14.dp), color = MaterialTheme.colorScheme.error) }
             if (state.activeId != null) {
                 AudiobookPlayerControls(state, onToggle = { viewModel.toggleAudiobook() },
-                    onSkip = { viewModel.skipAudiobook(it) }, onSeek = { viewModel.seekAudiobook(it) })
+                    onChapter = viewModel::audioChapter, onSkip = { viewModel.skipAudiobook(it) }, onSeek = { viewModel.seekAudiobook(it) })
             }
         }
     }
@@ -130,8 +160,11 @@ private fun AudiobookPlayerControls(
     state: AudiobookState,
     onToggle: () -> Unit,
     onSkip: (Long) -> Unit,
+    onChapter: (Int) -> Unit,
     onSeek: (Long) -> Unit,
 ) {
+    val chapters = remember(state.entries, state.activeId) { AudiobookCatalog.chapters(state.entries, state.activeId) }
+    val index = chapters.indexOfFirst { it.id == state.activeId }
     var dragging by remember(state.activeId) { mutableStateOf(false) }
     var fraction by remember(state.activeId) { mutableFloatStateOf(0f) }
     LaunchedEffect(state.positionMs, state.durationMs, state.activeId) {
@@ -141,35 +174,97 @@ private fun AudiobookPlayerControls(
         Column(Modifier.fillMaxWidth()) {
             Text(state.entries.firstOrNull { it.id == state.activeId }?.name.orEmpty(), maxLines = 1,
                 overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
+            if (chapters.size > 1 && index >= 0) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween) {
+                    IconButton(onClick = { onChapter(-1) }, enabled = index > 0 && !state.loading) {
+                        Icon(Icons.Default.SkipPrevious, "Предыдущая глава")
+                    }
+                    Text("Глава ${index + 1} из ${chapters.size}", style = MaterialTheme.typography.labelLarge)
+                    IconButton(onClick = { onChapter(1) }, enabled = index < chapters.lastIndex && !state.loading) {
+                        Icon(Icons.Default.SkipNext, "Следующая глава")
+                    }
+                }
+            }
             Slider(value = fraction, onValueChange = { dragging = true; fraction = it },
                 onValueChangeFinished = {
                     onSeek((fraction * state.durationMs).toLong()); dragging = false
                 }, enabled = !state.loading && state.durationMs > 0L)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(clock(if (dragging) (fraction * state.durationMs).toLong() else state.positionMs))
-                Text(clock(state.durationMs))
+                Text(audioClock(if (dragging) (fraction * state.durationMs).toLong() else state.positionMs))
+                Text(audioClock(state.durationMs))
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = { onSkip(-15_000L) }, enabled = !state.loading) {
-                    Icon(Icons.Default.SkipPrevious, contentDescription = "Назад на 15 секунд")
+                    Icon(Icons.Default.FastRewind, contentDescription = "Назад на 15 секунд")
                 }
                 Button(onClick = onToggle, enabled = !state.loading) {
                     Icon(if (state.playing) Icons.Default.Pause else Icons.Default.PlayArrow, contentDescription = null)
                     Text(if (state.loading) "Загрузка" else if (state.playing) "Пауза" else "Играть")
                 }
                 IconButton(onClick = { onSkip(15_000L) }, enabled = !state.loading) {
-                    Icon(Icons.Default.SkipNext, contentDescription = "Вперёд на 15 секунд")
+                    Icon(Icons.Default.FastForward, contentDescription = "Вперёд на 15 секунд")
                 }
             }
         }
     }
 }
 
-private fun clock(ms: Long): String {
+internal fun audioClock(ms: Long): String {
     val seconds = (ms / 1_000L).coerceAtLeast(0L)
     val h = seconds / 3600
     val m = (seconds / 60) % 60
     val s = seconds % 60
     return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%02d:%02d".format(m, s)
+}
+
+@Composable
+internal fun AudioFoldersDialog(
+    visible: Boolean,
+    state: AudiobookState,
+    busy: Boolean,
+    onAdd: (Uri) -> Unit,
+    onRefresh: () -> Unit,
+    onStop: (String) -> Unit,
+    onClose: () -> Unit,
+) {
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { result ->
+        if (result != null) {
+            onClose()
+            onAdd(result)
+        }
+    }
+    if (!visible) return
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("Папки аудиокниг") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Файлы остаются на носителе. Каждая подпапка — отдельная очередь глав в порядке номеров.")
+                LibraryActionButton(Icons.Default.FolderOpen, "Добавить папку", "Включая подпапки", enabled = !busy) {
+                    picker.launch(null)
+                }
+                if (state.folders.isNotEmpty()) {
+                    LibraryActionButton(Icons.Default.Refresh, "Обновить все", "Проверить файлы и найти новые", enabled = !busy) {
+                        onClose()
+                        onRefresh()
+                    }
+                    state.folders.forEach { folder ->
+                        val files = state.entries.filter { it.tree == folder.tree }
+                        val missing = files.count { it.missing }
+                        Text(folder.destination.ifBlank { folder.name }, style = MaterialTheme.typography.titleSmall)
+                        Text("Файлов: ${files.size}" + if (missing > 0) " · недоступно $missing" else "",
+                            style = MaterialTheme.typography.bodySmall)
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            TextButton(onClick = { picker.launch(folder.tree.toUri()) }, enabled = !busy) { Text("Доступ") }
+                            TextButton(onClick = { onStop(folder.tree) }, enabled = !busy) { Text("Не обновлять") }
+                        }
+                    }
+                    Text("«Не обновлять» оставляет главы и позиции в библиотеке.", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onClose) { Text("Закрыть") } },
+    )
 }

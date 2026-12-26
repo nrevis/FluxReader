@@ -4,6 +4,7 @@ data class LibraryFolderSummary(
     val path: String,
     val name: String,
     val bookCount: Int,
+    val audioCount: Int = 0,
 )
 
 /** Pure folder-tree logic shared by the SAF importer, repository operations, and Compose library UI. */

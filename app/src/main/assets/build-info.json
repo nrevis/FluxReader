@@ -1,6 +1,6 @@
 {
-  "versionName": "0.2.0-alpha.113",
-  "versionCode": 20130,
+  "versionName": "0.2.0-alpha.114",
+  "versionCode": 20131,
   "line": "0.2-clean-rewrite",
-  "focus": "library-main-folder-refresh"
+  "focus": "audio-folder-chapters"
 }

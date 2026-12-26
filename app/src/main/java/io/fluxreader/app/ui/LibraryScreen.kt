@@ -147,6 +147,12 @@ import io.fluxreader.app.audio.AudiobookState
 import io.fluxreader.app.audio.AudiobookEntry
 import io.fluxreader.app.audio.AudiobookFormatPolicy
 
+private fun folderCountLabel(folder: LibraryFolderSummary): String = when {
+    folder.audioCount == 0 -> libraryBookCount(folder.bookCount)
+    folder.bookCount == 0 -> "Аудио: ${folder.audioCount}"
+    else -> "${libraryBookCount(folder.bookCount)} · аудио ${folder.audioCount}"
+}
+
 internal fun libraryBookCount(count: Int): String {
     val noun = when {
         count % 100 in 11..14 -> "книг"
@@ -180,6 +186,9 @@ fun LibraryScreen(
     onFolderChanged: (String) -> Unit,
     audiobooks: AudiobookState,
     onImportAudio: (List<Uri>, String) -> Unit,
+    onAddAudioFolder: (Uri, String) -> Unit = { _, _ -> },
+    onRefreshAudioFolders: () -> Unit = {},
+    onStopUpdatingAudio: (String) -> Unit = {},
     onPlayAudio: (String) -> Unit,
     onMoveAudio: (String, String) -> Unit,
     onRemoveAudio: (String) -> Unit,
@@ -229,6 +238,7 @@ fun LibraryScreen(
     var managingBook by remember { mutableStateOf<BookRecord?>(null) }
     var managingFolder by remember { mutableStateOf<String?>(null) }
     var importChooserVisible by rememberSaveable { mutableStateOf(false) }
+    var audioFoldersVisible by rememberSaveable { mutableStateOf(false) }
     var folderManagerVisible by rememberSaveable { mutableStateOf(false) }
     var wastelandSearchRequested by remember { mutableStateOf(false) }
     var createFolderParent by remember { mutableStateOf<String?>(null) }
@@ -290,7 +300,7 @@ fun LibraryScreen(
     // Include audio-only folders in the navigation tree. Group-mode changes must NOT erase the
     // remembered folder: returning from Settings/Reader or switching themes should keep it.
     val navigationFolders = remember(books, folders, audiobooks.entries) {
-        LibraryFolderTree.allFolders(books, folders + audiobooks.entries.map { it.folderPath })
+        LibraryFolderTree.allFolders(books, folders + audiobooks.entries.flatMap { it.paths })
     }
     LaunchedEffect(settings.libraryGroupMode, books, navigationFolders, currentFolder) {
         if (settings.libraryGroupMode == LibraryGroupMode.FOLDER) {
@@ -336,9 +346,17 @@ fun LibraryScreen(
     val libraryCompactBottomContentPadding = if ((settings.useWastelandDesign || settings.useCyberpunkDesign)) 18.dp else 96.dp
     val visibleAudio = remember(audiobooks.entries, query, wastelandFilter) {
         audiobooks.entries.filter { entry ->
-            (query.isBlank() || entry.name.contains(query, ignoreCase = true)) &&
+            (query.isBlank() || entry.name.contains(query, ignoreCase = true) || entry.paths.any { it.contains(query, ignoreCase = true) }) &&
                 (wastelandFilter == WastelandLibraryFilter.ALL || wastelandFilter == WastelandLibraryFilter.AUDIO)
         }
+    }
+    val audioOnly = wastelandFilter == WastelandLibraryFilter.AUDIO
+    val audioFolders = remember(audiobooks.entries) {
+        LibraryFolderTree.allFolders(emptyList(), audiobooks.entries.flatMap { it.paths })
+    }
+    val resumeTrack = audiobooks.entries.firstOrNull { it.id == audiobooks.activeId && !it.missing }
+    val countLabel = if (audioOnly) "Аудио: ${audiobooks.entries.size}" else {
+        libraryBookCount(books.size) + if (audiobooks.entries.isNotEmpty()) " · аудио ${audiobooks.entries.size}" else ""
     }
     val continueBook = remember(books) {
         books.asSequence()
@@ -404,16 +422,38 @@ fun LibraryScreen(
         }
     }
 
+    AudioFoldersDialog(
+        visible = audioFoldersVisible,
+        state = audiobooks,
+        busy = importState.active,
+        onAdd = { uri ->
+            val destination = if (audioOnly && currentFolder !in audioFolders) "" else destinationFolder
+            onAddAudioFolder(uri, destination)
+        },
+        onRefresh = onRefreshAudioFolders,
+        onStop = onStopUpdatingAudio,
+        onClose = { audioFoldersVisible = false },
+    )
     val refreshButton: @Composable () -> Unit = {
         IconButton(
             enabled = !importState.active,
             onClick = {
-                if (mainFolder == null) folderManagerVisible = true else onRefreshMainFolder()
+                when {
+                    audioOnly && audiobooks.folders.isEmpty() -> audioFoldersVisible = true
+                    audioOnly -> onRefreshAudioFolders()
+                    mainFolder == null -> folderManagerVisible = true
+                    else -> onRefreshMainFolder()
+                }
             },
         ) {
             Icon(
                 Icons.Default.Refresh,
-                contentDescription = if (mainFolder == null) "Выбрать основную папку" else "Обновить папку ${mainFolder.name}",
+                contentDescription = when {
+                    audioOnly && audiobooks.folders.isEmpty() -> "Выбрать папку аудиокниг"
+                    audioOnly -> "Обновить папки аудиокниг"
+                    mainFolder == null -> "Выбрать основную папку"
+                    else -> "Обновить папку ${mainFolder.name}"
+                },
                 tint = if (LocalFluxThemeMode.current.isExperimentalChrome) LocalExperimentalColors.current.accent
                     else MaterialTheme.colorScheme.primary,
             )
@@ -481,6 +521,10 @@ fun LibraryScreen(
                         pendingImportFolder = destinationFolder
                         audioPicker.launch(arrayOf("audio/*", "application/octet-stream"))
                     }
+                    LibraryActionButton(Icons.Default.FolderSpecial, "Папки аудиокниг", "Добавить или обновить главы") {
+                        importChooserVisible = false
+                        audioFoldersVisible = true
+                    }
                     LibraryActionButton(Icons.Default.FolderOpen, "Папка",
                         if (mainFolder == null) "Запомнить для обновлений" else "Импорт с подпапками",
                     ) {
@@ -544,6 +588,21 @@ fun LibraryScreen(
                                 }
                             }
                     }
+                    if (audioOnly) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(onClick = { audioFoldersVisible = true }, enabled = !importState.active) {
+                                Icon(Icons.Default.FolderSpecial, contentDescription = null)
+                                Text("Папки", modifier = Modifier.padding(start = 4.dp))
+                            }
+                            if (resumeTrack != null) {
+                                TextButton(onClick = { onPlayAudio(resumeTrack.id) }, modifier = Modifier.weight(1f)) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = "Продолжить слушать")
+                                    Text(" ${resumeTrack.name.substringBeforeLast('.')} · ${audioClock(resumeTrack.positionMs)}",
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
                     if (settings.libraryShowContinue && wastelandFilter != WastelandLibraryFilter.AUDIO && continueBook != null && continueBook in visibleBooks) {
                         ContinueCard(
                             book = continueBook,
@@ -603,8 +662,8 @@ fun LibraryScreen(
                         onPlayAudio = onPlayAudio,
                         onMoveAudio = { movingAudioId = it },
                         onRemoveAudio = { deletingAudioId = it },
-                        folders = knownFolders,
-                        currentFolder = currentFolder,
+                        folders = if (audioOnly) audioFolders else knownFolders,
+                        currentFolder = if (audioOnly && currentFolder !in audioFolders) "" else currentFolder,
                         queryActive = query.isNotBlank(),
                         sortMode = settings.librarySortMode,
                         viewMode = settings.libraryViewMode,
@@ -725,7 +784,7 @@ fun LibraryScreen(
         ) {
             ExperimentalTopBar(
                 title = if (selectionMode) "Выбрано: $selectedCount" else "Библиотека",
-                subtitle = if (selectionMode) { if (selectedFolderPaths.isNotEmpty()) "Выбор папок" else "Выбор книг" } else "Книг: ${books.size} · ${libraryViewLabel(settings.libraryViewMode)}",
+                subtitle = if (selectionMode) { if (selectedFolderPaths.isNotEmpty()) "Выбор папок" else "Выбор книг" } else if (audiobooks.entries.isNotEmpty()) countLabel else "Книг: ${books.size} · ${libraryViewLabel(settings.libraryViewMode)}",
                 actions = {
                     if (selectionMode) {
                         LibrarySelectionActionsMenu(onClick = { selectionActionsVisible = true })
@@ -793,7 +852,7 @@ fun LibraryScreen(
                             Column {
                                 Text("Библиотека", fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(
-                                    libraryBookCount(books.size),
+                                    countLabel,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -939,7 +998,7 @@ fun LibraryScreen(
     deletingAudioId?.let { id ->
         DestructiveConfirmDialog(
             title = "Убрать аудиокнигу?",
-            message = "Запись будет убрана из библиотеки; исходный аудиофайл останется на устройстве.",
+            message = "Запись и её позиция исчезнут из всех папок библиотеки. Исходный файл останется на устройстве.",
             onConfirm = { onRemoveAudio(id); deletingAudioId = null },
             onDismiss = { deletingAudioId = null },
         )
@@ -1255,7 +1314,7 @@ private fun FolderActionsDialog(
 }
 
 @Composable
-private fun LibraryActionButton(
+internal fun LibraryActionButton(
     icon: ImageVector,
     label: String,
     supporting: String = "",
@@ -1513,7 +1572,7 @@ private fun ContinueCard(
 }
 
 @Composable
-private fun ImportProgressCard(
+internal fun ImportProgressCard(
     state: ImportUiState,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1716,15 +1775,23 @@ private fun FolderLibrary(
     modifier: Modifier = Modifier,
 ) {
     val normalizedFolder = LibraryFolderTree.normalize(currentFolder)
-    val childFolders = remember(books, folders, normalizedFolder, queryActive) {
-        if (queryActive) emptyList() else LibraryFolderTree.childFolders(books, normalizedFolder, folders)
+    val childFolders = remember(books, folders, normalizedFolder, queryActive, audioEntries) {
+        if (queryActive) emptyList() else {
+            val prefix = if (normalizedFolder.isBlank()) "" else "$normalizedFolder/"
+            val counts = audioEntries.asSequence().flatMap { track ->
+                track.paths.filter { it.startsWith(prefix) }.map { it.removePrefix(prefix).substringBefore('/') }.distinct()
+            }.groupingBy { it }.eachCount()
+            LibraryFolderTree.childFolders(books, normalizedFolder, folders).map {
+                it.copy(audioCount = counts[it.name] ?: 0)
+            }
+        }
     }
     val directBooks = remember(books, normalizedFolder, queryActive, sortMode) {
         val source = if (queryActive) books else LibraryFolderTree.directBooks(books, normalizedFolder)
         sortBooks(source, sortMode)
     }
     val directAudio = remember(audioEntries, normalizedFolder, queryActive) {
-        audioEntries.filter { queryActive || LibraryFolderTree.normalize(it.folderPath) == normalizedFolder }
+        audioEntries.filter { queryActive || normalizedFolder in it.paths }
     }
     val experimentalMode = LocalFluxThemeMode.current
     val wasteland = experimentalMode.isExperimentalChrome
@@ -1884,7 +1951,7 @@ private fun FolderTile(
                 color = if (themed) LocalFluxThemeMode.current.chromeText else MaterialTheme.colorScheme.onSurface,
                 style = if (compact) MaterialTheme.typography.labelMedium else MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.SemiBold)
-            Text(libraryBookCount(folder.bookCount), style = MaterialTheme.typography.labelSmall,
+            Text(folderCountLabel(folder), style = MaterialTheme.typography.labelSmall,
                 color = if (themed) LocalFluxThemeMode.current.chromeAccent else MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
@@ -1905,7 +1972,11 @@ private fun AudioLibraryCard(
 ) {
     val compact = viewMode == LibraryViewMode.COMPACT
     val listing = viewMode == LibraryViewMode.LIST
-    val format = audio.name.substringAfterLast('.', "Аудио").uppercase()
+    val format = when {
+        audio.missing -> "Недоступно"
+        audio.positionMs > 0L -> "${audioClock(audio.positionMs)} / ${audioClock(audio.durationMs)}"
+        else -> audio.name.substringAfterLast('.', "Аудио").uppercase()
+    }
     var actions by remember(audio.id) { mutableStateOf(false) }
     val tileContent: @Composable () -> Unit = {
         if (listing) {
@@ -1919,7 +1990,7 @@ private fun AudioLibraryCard(
                     tint = MaterialTheme.colorScheme.tertiary)
                 Column(Modifier.weight(1f)) {
                     Text(audio.name.substringBeforeLast('.'), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Text(format, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary)
+                    Text(format, style = MaterialTheme.typography.labelSmall, color = if (audio.missing) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary)
                 }
                 IconButton(onClick = { actions = true }) { Icon(Icons.Default.MoreVert, "Действия с аудиокнигой") }
             }
@@ -1938,7 +2009,7 @@ private fun AudioLibraryCard(
                 }
                 Text(audio.name.substringBeforeLast('.'), maxLines = 2, overflow = TextOverflow.Ellipsis,
                     style = if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.bodySmall)
-                Text(format, color = MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.labelSmall)
+                Text(format, color = if (audio.missing) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.labelSmall)
             }
         }
     }
@@ -1973,7 +2044,7 @@ private fun FolderRow(folder: LibraryFolderSummary, selected: Boolean, onClick: 
                     Text(folder.name, style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold, color = LocalFluxThemeMode.current.chromeText,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(libraryBookCount(folder.bookCount), style = MaterialTheme.typography.labelMedium,
+                    Text(folderCountLabel(folder), style = MaterialTheme.typography.labelMedium,
                         color = LocalFluxThemeMode.current.chromeAccent)
                 }
                 IconButton(onClick = onManage) {
@@ -2013,7 +2084,7 @@ private fun FolderRow(folder: LibraryFolderSummary, selected: Boolean, onClick: 
             }
             Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                 Text(folder.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(libraryBookCount(folder.bookCount), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(folderCountLabel(folder), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             IconButton(onClick = onManage) {
                 Icon(Icons.Default.MoreVert, contentDescription = "Действия с папкой", tint = MaterialTheme.colorScheme.onSurfaceVariant)

@@ -35,7 +35,11 @@ import java.util.zip.ZipFile
 import io.fluxreader.app.reader.PdfRendererEngine
 import kotlin.math.min
 
-class LibraryRepository(private val context: Context) {
+class LibraryRepository(
+    private val context: Context,
+    trees: SharedTreeAccess = SharedTreeAccess(context),
+    private val audioPaths: () -> List<String> = { emptyList() },
+) {
     private val libraryFile = File(context.filesDir, "library.json")
     private val foldersFile = File(context.filesDir, "library-folders.json")
     private val booksDir = File(context.filesDir, "books").apply { mkdirs() }
@@ -48,7 +52,7 @@ class LibraryRepository(private val context: Context) {
     val books: StateFlow<List<BookRecord>> = _books.asStateFlow()
     private val _folders = MutableStateFlow(loadFolders(_books.value))
     val folders: StateFlow<List<String>> = _folders.asStateFlow()
-    private val sourceStore = MainFolderStore(context, _folders.value)
+    private val sourceStore = MainFolderStore(context, _folders.value, trees)
     val mainFolder = sourceStore.source
 
     suspend fun forgetMainFolder() = withContext(Dispatchers.IO) { sourceStore.set(null) }
@@ -66,7 +70,6 @@ class LibraryRepository(private val context: Context) {
     )
 
     private data class FolderCursor(val documentId: String, val path: String, val depth: Int)
-    private data class TreeEntry(val documentId: String, val name: String, val mimeType: String, val size: Long?)
 
     suspend fun importBook(uri: Uri): BookRecord = withContext(Dispatchers.IO) {
         val outcome = importBookInternal(uri, folderPath = "")
@@ -165,7 +168,7 @@ class LibraryRepository(private val context: Context) {
             currentCoroutineContext().ensureActive()
             val folder = stack.removeLast()
             val children = try {
-                queryTreeChildren(treeUri, folder.documentId, MAX_TREE_DOCUMENTS - visitedDocuments + 1)
+                context.queryTreeChildren(treeUri, folder.documentId, MAX_TREE_DOCUMENTS - visitedDocuments + 1)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -880,7 +883,7 @@ class LibraryRepository(private val context: Context) {
     fun restoreFolderMembership(snapshot: Map<String, List<String>>): Int {
         if (snapshot.isEmpty()) return 0
         var changed = 0
-        val known = LibraryFolderTree.allFolders(_books.value, _folders.value).map { it.lowercase() }.toSet()
+        val known = allLibraryFolders().map { it.lowercase() }.toSet()
         _books.value = _books.value.map { book ->
             val previous = snapshot[book.id] ?: return@map book
             val restored = previous
@@ -898,11 +901,11 @@ class LibraryRepository(private val context: Context) {
 
     fun createFolder(parentPath: String, requestedName: String): String {
         val parent = LibraryFolderTree.normalize(parentPath)
-        require(parent.isBlank() || LibraryFolderTree.containsFolder(_books.value, parent, _folders.value)) {
+        require(parent.isBlank() || LibraryFolderTree.containsFolder(_books.value, parent, _folders.value + audioPaths())) {
             "Родительская папка больше не существует"
         }
         val cleanName = sanitizeFolderSegment(requestedName)
-        val known = LibraryFolderTree.allFolders(_books.value, _folders.value)
+        val known = allLibraryFolders()
         require(!LibraryFolderTree.siblingNameExists(known, parent, cleanName)) {
             "Папка «$cleanName» уже существует"
         }
@@ -911,10 +914,14 @@ class LibraryRepository(private val context: Context) {
         return path
     }
 
+    // Audio-only directories are virtual. Include them in validation without
+    // permanently adding empty folders when the last track is removed.
+    private fun allLibraryFolders() = LibraryFolderTree.allFolders(_books.value, _folders.value + audioPaths())
+
     fun renameFolder(folderPath: String, requestedName: String): String {
         val source = LibraryFolderTree.normalize(folderPath)
         require(source.isNotBlank()) { "Корневую папку переименовать нельзя" }
-        val known = LibraryFolderTree.allFolders(_books.value, _folders.value)
+        val known = allLibraryFolders()
         require(known.any { it.equals(source, ignoreCase = true) }) { "Папка больше не существует" }
         val parent = LibraryFolderTree.parent(source)
         val cleanName = sanitizeFolderSegment(requestedName)
@@ -931,7 +938,7 @@ class LibraryRepository(private val context: Context) {
         val source = LibraryFolderTree.normalize(folderPath)
         val targetParent = LibraryFolderTree.normalize(targetParentPath)
         require(source.isNotBlank()) { "Корневую папку переместить нельзя" }
-        val known = LibraryFolderTree.allFolders(_books.value, _folders.value)
+        val known = allLibraryFolders()
         require(known.any { it.equals(source, ignoreCase = true) }) { "Папка больше не существует" }
         require(targetParent.isBlank() || known.any { it.equals(targetParent, ignoreCase = true) }) {
             "Папка назначения больше не существует"
@@ -952,7 +959,7 @@ class LibraryRepository(private val context: Context) {
         val source = LibraryFolderTree.normalize(folderPath)
         val targetParent = LibraryFolderTree.normalize(targetParentPath)
         require(source.isNotBlank()) { "Корневую папку копировать нельзя" }
-        val known = LibraryFolderTree.allFolders(_books.value, _folders.value)
+        val known = allLibraryFolders()
         require(known.any { it.equals(source, ignoreCase = true) }) { "Папка больше не существует" }
         require(targetParent.isBlank() || known.any { it.equals(targetParent, ignoreCase = true) }) {
             "Папка назначения больше не существует"
@@ -988,7 +995,7 @@ class LibraryRepository(private val context: Context) {
     fun deleteFolder(folderPath: String): Int {
         val source = LibraryFolderTree.normalize(folderPath)
         require(source.isNotBlank()) { "Корневую папку удалить нельзя" }
-        val known = LibraryFolderTree.allFolders(_books.value, _folders.value)
+        val known = allLibraryFolders()
         require(known.any { it.equals(source, ignoreCase = true) }) { "Папка больше не существует" }
         val parent = LibraryFolderTree.parent(source)
         var affected = 0
@@ -1028,7 +1035,7 @@ class LibraryRepository(private val context: Context) {
         require(target.isNotBlank()) {
             "Для отдельной копии в корне используйте «Дублировать»"
         }
-        require(LibraryFolderTree.containsFolder(_books.value, target, _folders.value)) {
+        require(LibraryFolderTree.containsFolder(_books.value, target, _folders.value + audioPaths())) {
             "Папка назначения больше не существует"
         }
         _books.value = _books.value.map { book ->
@@ -1049,7 +1056,7 @@ class LibraryRepository(private val context: Context) {
         require(target.isNotBlank()) {
             "Для отдельных копий в корне используйте «Дублировать»"
         }
-        require(LibraryFolderTree.containsFolder(_books.value, target, _folders.value)) {
+        require(LibraryFolderTree.containsFolder(_books.value, target, _folders.value + audioPaths())) {
             "Папка назначения больше не существует"
         }
         var changed = 0
@@ -1070,7 +1077,7 @@ class LibraryRepository(private val context: Context) {
     fun moveBookToFolder(bookId: String, sourceFolderPath: String?, targetFolderPath: String) {
         val source = sourceFolderPath?.let(LibraryFolderTree::normalize)
         val target = LibraryFolderTree.normalize(targetFolderPath)
-        require(target.isBlank() || LibraryFolderTree.containsFolder(_books.value, target, _folders.value)) {
+        require(target.isBlank() || LibraryFolderTree.containsFolder(_books.value, target, _folders.value + audioPaths())) {
             "Папка назначения больше не существует"
         }
         _books.value = _books.value.map { book ->
@@ -1094,7 +1101,7 @@ class LibraryRepository(private val context: Context) {
         if (ids.isEmpty()) return 0
         val source = sourceFolderPath?.let(LibraryFolderTree::normalize)
         val target = LibraryFolderTree.normalize(targetFolderPath)
-        require(target.isBlank() || LibraryFolderTree.containsFolder(_books.value, target, _folders.value)) {
+        require(target.isBlank() || LibraryFolderTree.containsFolder(_books.value, target, _folders.value + audioPaths())) {
             "Папка назначения больше не существует"
         }
         var changed = 0
@@ -1124,7 +1131,7 @@ class LibraryRepository(private val context: Context) {
         require(sourceFile.isFile) { "Исходный файл книги не найден" }
         val targetFolder = targetFolderPath?.let(LibraryFolderTree::normalize)
         if (!targetFolder.isNullOrBlank()) {
-            require(LibraryFolderTree.containsFolder(_books.value, targetFolder, _folders.value)) {
+            require(LibraryFolderTree.containsFolder(_books.value, targetFolder, _folders.value + audioPaths())) {
                 "Папка назначения больше не существует"
             }
         }
@@ -1237,40 +1244,6 @@ class LibraryRepository(private val context: Context) {
         }
         val stem = if (extension.isBlank()) name else name.dropLast(extension.length)
         return "$stem — копия$extension"
-    }
-
-    private fun queryTreeChildren(treeUri: Uri, parentDocumentId: String, limit: Int): List<TreeEntry> {
-        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocumentId)
-        val projection = arrayOf(
-            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-            DocumentsContract.Document.COLUMN_MIME_TYPE,
-            DocumentsContract.Document.COLUMN_SIZE,
-        )
-        return buildList {
-            context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-                val idIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                val nameIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                val mimeIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-                require(idIndex >= 0 && nameIndex >= 0 && mimeIndex >= 0) {
-                    "Провайдер файлов вернул неполные сведения о папке"
-                }
-                val sizeIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
-                check(!cursor.extras.getBoolean(DocumentsContract.EXTRA_LOADING)) { "Папка ещё загружается" }
-                while (size < limit && cursor.moveToNext()) {
-                    val id = cursor.getString(idIndex).orEmpty()
-                    if (id.isBlank()) continue
-                    add(
-                        TreeEntry(
-                            documentId = id,
-                            name = cursor.getString(nameIndex).orEmpty().ifBlank { "Без имени" },
-                            mimeType = cursor.getString(mimeIndex).orEmpty(),
-                            size = if (sizeIndex < 0 || cursor.isNull(sizeIndex)) null else cursor.getLong(sizeIndex).takeIf { it > 0 },
-                        ),
-                    )
-                }
-            } ?: error("Провайдер файлов не вернул содержимое папки")
-        }
     }
 
     private fun sanitizeFolderSegment(value: String): String = value

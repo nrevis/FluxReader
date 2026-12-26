@@ -29,17 +29,19 @@ public class LibraryTestDocumentsProvider extends DocumentsProvider {
     @Override public Cursor queryDocument(String id, String[] projection) { return rows(projection, new String[]{id}); }
     @Override public Cursor queryChildDocuments(String parent, String[] projection, String sortOrder) {
         return rows(projection, parent.equals("root") ? new String[]{"root/one.txt", "root/series"}
-            : parent.equals("root/series") ? new String[]{"root/series/two.txt"} : new String[]{});
+            : parent.equals("root/series") ? new String[]{"root/series/two.txt", "root/series/10.wav", "root/series/2.wav", "root/series/copy.wav"} : new String[]{});
     }
     @Override public ParcelFileDescriptor openDocument(String id, String mode, CancellationSignal signal) throws FileNotFoundException {
-        if (!mode.equals("r") || !(id.equals("root/one.txt") || id.equals("root/series/two.txt"))) throw new FileNotFoundException(id);
+        if (!mode.equals("r") || !(id.equals("root/one.txt") || id.equals("root/series/two.txt") || id.endsWith(".wav"))) throw new FileNotFoundException(id);
         File file = new File(getContext().getCacheDir(), "saf-fixture-" + id.replace('/', '-'));
         try (FileOutputStream out = new FileOutputStream(file)) {
             out.write(bookText(id));
         } catch (IOException e) { throw new FileNotFoundException(e.getMessage()); }
         return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
     }
-    private byte[] bookText(String id) { return ("Тестовая книга " + id + ". Однажды наступило тихое утро.").getBytes(StandardCharsets.UTF_8); }
+    private byte[] bookText(String id) {
+        if (id.equals("root/series/copy.wav")) id = "root/series/2.wav";
+        return ("Тестовая книга " + id + ". Однажды наступило тихое утро.").getBytes(StandardCharsets.UTF_8); }
     private MatrixCursor rows(String[] projection, String[] ids) {
         String[] columns = projection != null ? projection : new String[]{Document.COLUMN_DOCUMENT_ID,
             Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE, Document.COLUMN_FLAGS};
@@ -50,9 +52,10 @@ public class LibraryTestDocumentsProvider extends DocumentsProvider {
             for (String column : columns) {
                 Object value = null;
                 if (column.equals(Document.COLUMN_DOCUMENT_ID)) value = id;
-                else if (column.equals(Document.COLUMN_DISPLAY_NAME)) value = id.equals("root") ? "Каталог"
+                else if (column.equals(Document.COLUMN_DISPLAY_NAME)) value = id.endsWith(".wav") ? id.substring(id.lastIndexOf('/') + 1)
+                    : id.equals("root") ? "Каталог"
                     : id.equals("root/series") ? "Серия" : id.equals("root/one.txt") ? "Первая.txt" : "Вторая.txt";
-                else if (column.equals(Document.COLUMN_MIME_TYPE)) value = directory ? Document.MIME_TYPE_DIR : "text/plain";
+                else if (column.equals(Document.COLUMN_MIME_TYPE)) value = directory ? Document.MIME_TYPE_DIR : id.endsWith(".wav") ? "audio/wav" : "text/plain";
                 else if (column.equals(Document.COLUMN_SIZE)) value = directory ? 0L : bookText(id).length;
                 else if (column.equals(Document.COLUMN_FLAGS)) value = 0;
                 row.add(value);

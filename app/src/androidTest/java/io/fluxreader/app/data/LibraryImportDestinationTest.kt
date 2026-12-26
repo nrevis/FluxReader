@@ -10,6 +10,9 @@ import android.provider.DocumentsContract
 import androidx.core.content.FileProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import io.fluxreader.app.audio.AudiobookController
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -68,14 +71,7 @@ class LibraryImportDestinationTest {
     @Test fun importedDirectoryKeepsItsRootAndSubfoldersInsideTheDestination() = runBlocking {
         val isolated = isolatedContext()
         val repository = LibraryRepository(isolated)
-        val uri = DocumentsContract.buildTreeDocumentUri("io.fluxreader.app.test.librarydocuments", "root")
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
-        context.startActivity(Intent().setComponent(ComponentName("io.fluxreader.app.test",
-            "io.fluxreader.app.data.LibraryTestGrantActivity")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        for (attempt in 0 until 100) {
-            if (context.checkUriPermission(uri, Process.myPid(), Process.myUid(), Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED) break
-            Thread.sleep(20)
-        }
+        val uri = requestGrant()
         val result = repository.importFolder(uri, "Книги/Фэнтези")
         assertEquals(result.toString(), 2, result.added)
         assertEquals(0, result.skipped)
@@ -130,10 +126,74 @@ class LibraryImportDestinationTest {
         assertEquals(2, File(context.filesDir, "books").listFiles()!!.size)
     }
 
+    private fun requestGrant(): Uri {
+        val uri = DocumentsContract.buildTreeDocumentUri("io.fluxreader.app.test.librarydocuments", "root")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        context.startActivity(Intent().setComponent(ComponentName("io.fluxreader.app.test",
+            "io.fluxreader.app.data.LibraryTestGrantActivity")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        for (attempt in 0 until 100) {
+            if (context.checkUriPermission(uri, Process.myPid(), Process.myUid(), Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED) break
+            Thread.sleep(20)
+        }
+        return uri
+    }
+
+    @Test fun audioAndBooksShareOneGrantAndARescanKeepsTheLegacyChapterPosition() = runBlocking {
+        val isolated = isolatedContext()
+        val grants = SharedTreeAccess(isolated)
+        val uri = requestGrant()
+        val document = DocumentsContract.buildDocumentUri(uri.authority!!, "root/series/2.wav")
+        val item = JSONObject().put("id", "old").put("uri", document.toString()).put("name", "2.wav")
+            .put("positionMs", 11000L).put("durationMs", 52000L)
+        val prefs = isolated.getSharedPreferences("audiobook_library_v1", 0)
+        prefs.edit().putString("books", JSONArray().put(item).toString()).apply()
+        val audio = AudiobookController(isolated, grants)
+        val books = LibraryRepository(isolated, grants)
+        books.importFolder(uri)
+        audio.import(emptyList(), tree = uri)
+        assertEquals(listOf("2.wav", "10.wav"), audio.state.value.entries.map { it.name })
+        assertEquals("old", audio.state.value.activeId)
+        assertEquals(11000L, audio.state.value.positionMs)
+        assertEquals("Каталог/Серия", audio.state.value.entries.first().folderPath)
+        books.forgetMainFolder()
+        assertTrue(isolated.contentResolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission })
+        audio.seek(28000)
+        audio.close()
+        val restored = AudiobookController(isolated, grants)
+        restored.import(emptyList())
+        assertEquals(2, restored.state.value.entries.size)
+        assertEquals("old", restored.state.value.activeId)
+        assertEquals(28000L, restored.state.value.entries.first().positionMs)
+        assertEquals(28000L, restored.state.value.positionMs)
+        val audioOnly = LibraryRepository(isolated, grants) { restored.state.value.entries.flatMap { it.paths } }
+        restored.move("old", "Личные/Позже")
+        val renamed = audioOnly.renameFolder("Личные", "Мои")
+        restored.rebaseFolder("Личные", renamed)
+        restored.import(emptyList())
+        assertEquals("Мои/Позже", restored.state.value.entries.first { it.id == "old" }.folderPath)
+        assertEquals("Каталог/Серия", restored.state.value.entries.first { it.id == "old" }.sourcePath)
+        val copied = audioOnly.copyFolder("Мои", "")
+        restored.copyFolder("Мои", copied)
+        restored.import(emptyList())
+        val linked = AudiobookController(isolated, grants).state.value.entries.first { it.id == "old" }
+        assertEquals(setOf("Мои/Позже", "$copied/Позже"), linked.paths.toSet())
+        assertEquals(28000L, linked.positionMs)
+        assertEquals(2, restored.state.value.entries.size)
+        restored.stopUpdating(uri.toString())
+        assertTrue(restored.state.value.folders.isEmpty())
+        assertTrue(isolated.contentResolver.persistedUriPermissions.any { it.uri == uri })
+        restored.state.value.entries.forEach { restored.remove(it.id) }
+        assertFalse(isolated.contentResolver.persistedUriPermissions.any { it.uri == uri })
+        restored.close()
+        prefs.edit().clear().apply()
+    }
+
     private fun isolatedContext(): ContextWrapper {
         val base = InstrumentationRegistry.getInstrumentation().targetContext
         val root = File(base.cacheDir, "updates/library-import-tests/${System.nanoTime()}").apply { mkdirs() }
         return object : ContextWrapper(base) {
+            override fun getSharedPreferences(name: String, mode: Int) =
+                base.getSharedPreferences("test.${root.name}.$name", mode)
             override fun getFilesDir() = File(root, "files").apply { mkdirs() }
             override fun getCacheDir() = File(root, "cache").apply { mkdirs() }
         }

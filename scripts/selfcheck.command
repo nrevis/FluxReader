@@ -419,7 +419,7 @@ echo "✅ alpha.15 fullscreen safe-area / cutout / line-snap guards OK"
 
 # alpha.16 folder hierarchy / typography guards
 grep -q 'ActivityResultContracts.OpenDocumentTree' app/src/main/java/io/fluxreader/app/ui/LibraryScreen.kt
-grep -q 'DocumentsContract.buildChildDocumentsUriUsingTree' app/src/main/java/io/fluxreader/app/data/LibraryRepository.kt
+grep -q 'DocumentsContract.buildChildDocumentsUriUsingTree' app/src/main/java/io/fluxreader/app/data/MainFolder.kt
 grep -q 'folderPaths' app/src/main/java/io/fluxreader/app/data/Models.kt
 grep -q 'LibraryGroupMode.FOLDER' app/src/main/java/io/fluxreader/app/ui/LibraryScreen.kt
 grep -q 'object LibraryFolderTree' app/src/main/java/io/fluxreader/app/data/LibraryFolderTree.kt
@@ -968,7 +968,7 @@ if grep -q 'delay(' "$APP_VM" && ! grep -q '^import kotlinx.coroutines.delay$' "
   echo "❌ alpha.43.1: AppViewModel uses delay() without importing kotlinx.coroutines.delay"
   exit 70
 fi
-ACTION_SIG="$(grep -A7 -F 'private fun LibraryActionButton(' "$LIBRARY_UI")"
+ACTION_SIG="$(grep -A7 -F 'internal fun LibraryActionButton(' "$LIBRARY_UI")"
 DESTRUCTIVE_LINE="$(printf '%s\n' "$ACTION_SIG" | grep -n 'destructive: Boolean = false' | head -1 | cut -d: -f1)"
 ONCLICK_LINE="$(printf '%s\n' "$ACTION_SIG" | grep -n 'onClick: () -> Unit' | head -1 | cut -d: -f1)"
 if [[ -z "$DESTRUCTIVE_LINE" || -z "$ONCLICK_LINE" || "$ONCLICK_LINE" -le "$DESTRUCTIVE_LINE" ]]; then
@@ -1209,7 +1209,7 @@ grep -q 'ImportPhase.SCANNING_FOLDER' app/src/main/java/io/fluxreader/app/data/L
   echo "❌ alpha.49: folder scan progress missing"
   exit 111
 }
-grep -q 'private fun ImportProgressCard(' app/src/main/java/io/fluxreader/app/ui/LibraryScreen.kt || {
+grep -q 'internal fun ImportProgressCard(' app/src/main/java/io/fluxreader/app/ui/LibraryScreen.kt || {
   echo "❌ alpha.49: library progress card missing"
   exit 112
 }
@@ -1686,6 +1686,10 @@ test -s "$AUDIO" && test -s "$AUDIO_UI" || { echo "❌ audio files absent"; exit
 grep -Fq 'AppRoute.AUDIOBOOKS -> AudiobooksScreen(' app/src/main/java/io/fluxreader/app/ui/FluxReaderApp.kt || exit 248
 grep -Fq 'ActivityResultContracts.OpenMultipleDocuments()' "$AUDIO_UI" || exit 249
 grep -Fq 'takePersistableUriPermission' "$AUDIO" || exit 250
+grep -Fq 'ActivityResultContracts.OpenDocumentTree()' "$AUDIO_UI"
+grep -Fq 'fun AudioFoldersDialog(' "$AUDIO_UI"
+grep -Fq 'onRefreshAudioFolders = viewModel::refreshAudioFolders' app/src/main/java/io/fluxreader/app/ui/FluxReaderApp.kt
+grep -Fq 'AudiobookCatalog.merge' "$AUDIO"
 test -s app/src/main/java/io/fluxreader/app/audio/AudiobookFormatPolicy.kt || exit 254
 grep -Fq 'safeFrameAlreadyApplied' app/src/main/java/io/fluxreader/app/ui/ReaderScreen.kt || exit 251
 grep -Fq 'onPlayAudio = viewModel::openAudiobook' app/src/main/java/io/fluxreader/app/ui/FluxReaderApp.kt || exit 252

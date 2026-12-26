@@ -19,6 +19,7 @@ import io.fluxreader.app.data.ReadingPositionPolicy
 import io.fluxreader.app.data.ReadingPositionSource
 import io.fluxreader.app.data.BookRecord
 import io.fluxreader.app.data.ChapterContent
+import io.fluxreader.app.data.SharedTreeAccess
 import io.fluxreader.app.data.LibraryRepository
 import io.fluxreader.app.data.LibraryFolderTree
 import io.fluxreader.app.data.LibraryCoverCache
@@ -164,7 +165,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun downloadGitHubUpdate() = updateManager.download()
     fun installGitHubUpdate() = updateManager.requestInstall()
 
-    private val libraryRepository = LibraryRepository(application)
+    private val sharedTrees = SharedTreeAccess(application)
+    private val audiobookController = AudiobookController(application, sharedTrees)
+    private val libraryRepository = LibraryRepository(application, sharedTrees) {
+        audiobookController.state.value.entries.flatMap { it.paths }
+    }
     private val settingsRepository = ReaderSettingsRepository(application)
     private val contentRepository = BookContentRepository(application)
     private val bookDialogueRepository = BookDialogueRepository(application.cacheDir, contentRepository)
@@ -178,7 +183,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
     }
 
-    private val audiobookController = AudiobookController(application)
     val audiobooks = audiobookController.state
 
     val books = libraryRepository.books
@@ -406,8 +410,38 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun importAudiobooks(uris: List<Uri>, folderPath: String = "") {
-        val imported = audiobookController.import(uris, folderPath)
-        _message.value = if (imported > 0) "Добавлено аудиокниг: $imported" else "Аудиофайлы не добавлены"
+        if (uris.isNotEmpty()) scanAudio(uris, folderPath, null)
+    }
+
+    fun addAudioFolder(tree: Uri, destination: String) = scanAudio(emptyList(), destination, tree)
+    fun refreshAudioFolders() = scanAudio(emptyList(), "", null)
+    fun stopUpdatingAudioFolder(tree: String) {
+        if (importJob?.isActive != true) audiobookController.stopUpdating(tree)
+    }
+    fun audioChapter(delta: Int) = audiobookController.chapter(delta)
+
+    private fun scanAudio(uris: List<Uri>, destination: String, tree: Uri?) {
+        if (importJob?.isActive == true) return
+        val title = "Проверяю аудиокниги"
+        _importState.value = ImportUiState(active = true, title = title)
+        importJob = launchHandled(onError = {
+            _importState.value = ImportUiState()
+            _message.value = if (it is IllegalArgumentException || it is IllegalStateException) {
+                it.message ?: "Не удалось открыть папку"
+            } else "Не удалось прочитать аудиофайлы. Проверьте доступ и носитель."
+        }) {
+            val job = kotlinx.coroutines.currentCoroutineContext()[Job]
+            try {
+                _message.value = audiobookController.import(uris, destination, tree) { name ->
+                    if (job?.isActive == true) _importState.value = ImportUiState(active = true, title = title, detail = name)
+                }
+                if (tree != null) settingsRepository.update {
+                    it.copy(libraryGroupMode = io.fluxreader.app.data.LibraryGroupMode.FOLDER)
+                }
+            } finally {
+                if (job == importJob) _importState.value = ImportUiState()
+            }
+        }
     }
 
     fun playAudiobook(id: String) = audiobookController.play(id)
@@ -419,7 +453,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun skipAudiobook(deltaMs: Long) = audiobookController.skip(deltaMs)
     fun seekAudiobook(ms: Long) = audiobookController.seek(ms)
     fun removeAudiobook(id: String) = audiobookController.remove(id)
-    fun moveAudiobook(id: String, folderPath: String) = audiobookController.move(id, folderPath)
+    fun moveAudiobook(id: String, folderPath: String) = audiobookController.move(id, folderPath, _libraryFolder.value)
     fun openAudiobook(id: String) {
         audiobookController.play(id)
         showAudiobooks()
@@ -700,7 +734,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun copyLibraryFolder(folderPath: String, targetParentPath: String) {
         runCatching { libraryRepository.copyFolder(folderPath, targetParentPath) }
-            .onSuccess { path -> _message.value = "Папка скопирована: ${io.fluxreader.app.data.LibraryFolderTree.name(path)}" }
+            .onSuccess { path ->
+                audiobookController.copyFolder(folderPath, path)
+                _message.value = "Папка скопирована: ${io.fluxreader.app.data.LibraryFolderTree.name(path)}"
+            }
             .onFailure { error -> _message.value = error.userMessage("Не удалось скопировать папку") }
     }
 
