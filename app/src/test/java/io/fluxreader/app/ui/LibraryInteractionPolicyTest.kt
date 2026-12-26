@@ -5,6 +5,12 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LibraryInteractionPolicyTest {
+    @Test fun folderAndLibraryCountersUseRussianNumberForms() {
+        for (number in listOf(1, 21, 101)) assertEquals("$number книга", libraryBookCount(number))
+        for (number in listOf(2, 4, 22, 104)) assertEquals("$number книги", libraryBookCount(number))
+        for (number in listOf(0, 5, 11, 12, 14, 111)) assertEquals("$number книг", libraryBookCount(number))
+    }
+
     @Test fun firstLongPressSelectsButDoesNotOpenTheGroupMenu() {
         val result = LibraryInteractionPolicy.longPressBook(emptySet(), false, "one")
         assertEquals(setOf("one"), result.selectedIds)

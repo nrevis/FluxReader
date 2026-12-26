@@ -17,26 +17,27 @@ class MainActivity : ComponentActivity() {
         setContent { FluxReaderApp(viewModel) }
     }
 
-
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         viewModel.handleTrimMemory(level)
     }
 
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        val isVolumeKey = event.keyCode == KeyEvent.KEYCODE_VOLUME_UP || event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
-        if (isVolumeKey && viewModel.route.value == AppRoute.SPEED && viewModel.settings.value.speedVolumeKeysEnabled) {
-            if (event.action == KeyEvent.ACTION_UP) {
-                val held = event.eventTime - event.downTime >= 500L
-                if (held) {
-                    if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP) viewModel.speedNextSentence()
-                    else viewModel.speedPreviousSentence()
-                } else {
-                    viewModel.speedToggle()
-                }
+    private fun handlesSpeedKey(keyCode: Int): Boolean =
+        (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) &&
+            viewModel.route.value == AppRoute.SPEED && viewModel.settings.value.speedVolumeKeysEnabled
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
+        handlesSpeedKey(keyCode) || super.onKeyDown(keyCode, event)
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (!handlesSpeedKey(keyCode)) return super.onKeyUp(keyCode, event)
+        if (!event.isCanceled) {
+            when {
+                event.eventTime - event.downTime < 500L -> viewModel.speedToggle()
+                keyCode == KeyEvent.KEYCODE_VOLUME_UP -> viewModel.speedNextSentence()
+                else -> viewModel.speedPreviousSentence()
             }
-            return true
         }
-        return super.dispatchKeyEvent(event)
+        return true
     }
 }

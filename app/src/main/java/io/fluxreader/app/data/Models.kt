@@ -237,6 +237,8 @@ data class FolderImportResult(
     val folderCount: Int,
     val firstError: String = "",
     val addedBookIds: List<String> = emptyList(),
+    val unchanged: Int = 0,
+    val temporaryGrant: Boolean = false,
 )
 
 data class SourceImportResult(

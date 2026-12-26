@@ -19,7 +19,7 @@ public class LibraryTestDocumentsProvider extends DocumentsProvider {
     @Override public boolean onCreate() {
         getContext().grantUriPermission("io.fluxreader.app",
             DocumentsContract.buildTreeDocumentUri("io.fluxreader.app.test.librarydocuments", "root"),
-            Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+            Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         return true;
     }
     @Override public Cursor queryRoots(String[] projection) {
@@ -35,10 +35,11 @@ public class LibraryTestDocumentsProvider extends DocumentsProvider {
         if (!mode.equals("r") || !(id.equals("root/one.txt") || id.equals("root/series/two.txt"))) throw new FileNotFoundException(id);
         File file = new File(getContext().getCacheDir(), "saf-fixture-" + id.replace('/', '-'));
         try (FileOutputStream out = new FileOutputStream(file)) {
-            out.write(("Тестовая книга " + id + ". Однажды наступило тихое утро.").getBytes(StandardCharsets.UTF_8));
+            out.write(bookText(id));
         } catch (IOException e) { throw new FileNotFoundException(e.getMessage()); }
         return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
     }
+    private byte[] bookText(String id) { return ("Тестовая книга " + id + ". Однажды наступило тихое утро.").getBytes(StandardCharsets.UTF_8); }
     private MatrixCursor rows(String[] projection, String[] ids) {
         String[] columns = projection != null ? projection : new String[]{Document.COLUMN_DOCUMENT_ID,
             Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE, Document.COLUMN_FLAGS};
@@ -52,7 +53,7 @@ public class LibraryTestDocumentsProvider extends DocumentsProvider {
                 else if (column.equals(Document.COLUMN_DISPLAY_NAME)) value = id.equals("root") ? "Каталог"
                     : id.equals("root/series") ? "Серия" : id.equals("root/one.txt") ? "Первая.txt" : "Вторая.txt";
                 else if (column.equals(Document.COLUMN_MIME_TYPE)) value = directory ? Document.MIME_TYPE_DIR : "text/plain";
-                else if (column.equals(Document.COLUMN_SIZE)) value = directory ? 0L : 100L;
+                else if (column.equals(Document.COLUMN_SIZE)) value = directory ? 0L : bookText(id).length;
                 else if (column.equals(Document.COLUMN_FLAGS)) value = 0;
                 row.add(value);
             }

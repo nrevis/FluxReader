@@ -183,6 +183,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     val books = libraryRepository.books
     val folders = libraryRepository.folders
+    val mainFolder = libraryRepository.mainFolder
     private val libraryUiPrefs = application.getSharedPreferences("library_ui_state", Application.MODE_PRIVATE)
     private val _libraryFolder = MutableStateFlow(
         LibraryFolderTree.normalize(libraryUiPrefs.getString("opened_folder_v1", "").orEmpty())
@@ -560,34 +561,64 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun importFolder(treeUri: Uri, destinationFolder: String = "") {
+        scanBooks(treeUri, destinationFolder)
+    }
+
+    fun setMainFolder(treeUri: Uri, destinationFolder: String) {
+        scanBooks(treeUri, destinationFolder, makeMain = true)
+    }
+
+    fun refreshMainFolder() {
+        scanBooks(null, "")
+    }
+
+    fun forgetMainFolder() {
+        if (importJob?.isActive == true) return
+        launchHandled(onError = { _message.value = "Не удалось отключить папку" }) {
+            libraryRepository.forgetMainFolder()
+            _message.value = "Папка отключена. Книги остались в библиотеке."
+        }
+    }
+
+    private fun scanBooks(treeUri: Uri?, destinationFolder: String, makeMain: Boolean = false) {
         if (importJob?.isActive == true) {
             _message.value = "Импорт уже выполняется"
             return
         }
+        val refresh = treeUri == null
         _importState.value = ImportUiState(active = true, title = "Сканирую папку")
         importJob = launchHandled(
             onError = {
                 _importState.value = ImportUiState()
-                _message.value = it.userMessage("Не удалось импортировать папку")
+                _message.value = if (refresh && it is SecurityException) {
+                    "Нет доступа. Выберите папку заново через «Добавить»."
+                } else it.userMessage("Не удалось прочитать папку")
             },
         ) {
             try {
-                val result = libraryRepository.importFolder(treeUri, destinationFolder) { progress ->
-                    publishImportProgress(progress)
+                val result = if (treeUri == null) {
+                    libraryRepository.refreshMainFolder { publishImportProgress(it) }
+                } else {
+                    libraryRepository.importFolder(treeUri, destinationFolder, makeMain) { publishImportProgress(it) }
                 }
                 result.addedBookIds.forEach { id -> libraryRepository.find(id)?.let(::prepareMetadata) }
-                if (result.folderCount > 0) {
+                if (!refresh && result.folderCount > 0) {
                     settingsRepository.update { it.copy(libraryGroupMode = io.fluxreader.app.data.LibraryGroupMode.FOLDER) }
                 }
                 _message.value = buildString {
-                    append("Папка: добавлено ").append(result.added)
-                    if (result.linkedExisting > 0) append(", привязано существующих ").append(result.linkedExisting)
-                    append(", папок ").append(result.folderCount)
-                    if (result.skipped > 0) append(", ошибок ").append(result.skipped)
+                    if (result.temporaryGrant) append("Разовый доступ. ")
+                    if (refresh && result.added == 0 && result.skipped == 0) {
+                        append("Новых книг нет")
+                    } else {
+                        append("Добавлено ").append(result.added)
+                    }
+                    if (result.unchanged > 0) append(" · совпадений по файлам ").append(result.unchanged)
+                    if (result.linkedExisting > 0) append(" · привязано ").append(result.linkedExisting)
+                    if (result.skipped > 0) append(" · пропущено ").append(result.skipped)
                     if (result.firstError.isNotBlank()) append(" · ").append(result.firstError)
                 }
             } finally {
-                _importState.value = ImportUiState()
+                if (kotlinx.coroutines.currentCoroutineContext()[Job] == importJob) _importState.value = ImportUiState()
             }
         }
     }

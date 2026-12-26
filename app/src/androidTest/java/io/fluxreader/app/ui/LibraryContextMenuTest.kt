@@ -90,7 +90,25 @@ class LibraryContextMenuTest(private val theme: String, private val view: Librar
         }
     }
 
+    @Test fun folderUpdateIsAccessibleAndNeverStartsWithoutAChoice() {
+        showLibrary()
+        compose.onNodeWithContentDescription("Выбрать основную папку").performClick()
+        compose.onNodeWithText("Основная папка").assertIsDisplayed()
+        compose.onNodeWithText("Выбрать папку").assertIsDisplayed()
+        compose.onNodeWithText("Закрыть").performClick()
+    }
+
+    @Test fun linkedFolderRefreshesWithOneTap() {
+        var requests = 0
+        val folder = MainFolder(android.net.Uri.parse("content://example/tree/Books"), "Books", "Книги/Books")
+        showLibrary(mainFolder = folder, onRefresh = { requests++ })
+        compose.onNodeWithContentDescription("Обновить папку Books").assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals(1, requests) }
+    }
+
     private fun showLibrary(
+        mainFolder: MainFolder? = null,
+        onRefresh: () -> Unit = {},
         onCreate: (String, String) -> Unit = { _, _ -> },
         folderFixture: Boolean = false,
         onMoveFolder: (String, String) -> Unit = { _, _ -> },
@@ -113,6 +131,7 @@ class LibraryContextMenuTest(private val theme: String, private val view: Librar
                         else listOf("Книги/Фэнтези"), currentFolder = "Книги/Фэнтези", onFolderChanged = {},
                     audiobooks = AudiobookState(), onImportAudio = { _, _ -> }, onPlayAudio = {}, onMoveAudio = { _, _ -> }, onRemoveAudio = {},
                     settings = settings, importState = ImportUiState(), onCancelImport = {}, onImport = { _, _ -> }, onImportFolder = { _, _ -> },
+                    mainFolder = mainFolder, onRefreshMainFolder = onRefresh,
                     onOpen = {}, onSpeed = {}, onDelete = {}, onDeleteBooks = onDeleteBooks, onCopyBook = { _, _ -> }, onCopyBooks = { _, _ -> },
                     onMoveBook = { _, _, _ -> }, onMoveBooks = { _, _, _ -> }, onDuplicateBook = { _, _ -> }, onExportBook = { _, _ -> },
                     onCreateFolder = onCreate, onCreateFolderWithBooks = { _, _, _, _ -> null }, onRenameFolder = { _, _ -> },

@@ -1,7 +1,6 @@
 package io.fluxreader.app.data
 
 import android.content.Context
-import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -12,6 +11,7 @@ import android.graphics.Shader
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.provider.DocumentsContract
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -48,6 +48,10 @@ class LibraryRepository(private val context: Context) {
     val books: StateFlow<List<BookRecord>> = _books.asStateFlow()
     private val _folders = MutableStateFlow(loadFolders(_books.value))
     val folders: StateFlow<List<String>> = _folders.asStateFlow()
+    private val sourceStore = MainFolderStore(context, _folders.value)
+    val mainFolder = sourceStore.source
+
+    suspend fun forgetMainFolder() = withContext(Dispatchers.IO) { sourceStore.set(null) }
 
     init {
         // Older library entries may predate cover extraction. Repair only missing files in the
@@ -62,7 +66,7 @@ class LibraryRepository(private val context: Context) {
     )
 
     private data class FolderCursor(val documentId: String, val path: String, val depth: Int)
-    private data class TreeEntry(val documentId: String, val name: String, val mimeType: String)
+    private data class TreeEntry(val documentId: String, val name: String, val mimeType: String, val size: Long?)
 
     suspend fun importBook(uri: Uri): BookRecord = withContext(Dispatchers.IO) {
         val outcome = importBookInternal(uri, folderPath = "")
@@ -93,18 +97,59 @@ class LibraryRepository(private val context: Context) {
         }
     }
 
+    suspend fun refreshMainFolder(onProgress: (SourceImportProgress) -> Unit = {}): FolderImportResult {
+        val folder = mainFolder.value ?: error("Выберите основную папку")
+        return withContext(Dispatchers.IO) { scanFolder(folder, refresh = true, onProgress = onProgress) }
+    }
+
     suspend fun importFolder(
         treeUri: Uri,
         destinationFolder: String = "",
+        makeMain: Boolean = false,
         onProgress: (SourceImportProgress) -> Unit = {},
     ): FolderImportResult = withContext(Dispatchers.IO) {
-        val resolver = context.contentResolver
-        runCatching { resolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         val rootId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }
             .getOrElse { throw IllegalArgumentException("Не удалось открыть выбранную папку") }
         val rootUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootId)
         val rootName = sanitizeFolderSegment(displayName(rootUri).orEmpty().ifBlank { "Папка" })
-        val rootPath = LibraryFolderTree.join(destinationFolder, rootName)
+        val previous = mainFolder.value
+        val select = makeMain || previous == null
+        val same = previous?.takeIf { it.tree == treeUri }
+        val path = if (makeMain && same != null) same.destination else LibraryFolderTree.join(destinationFolder, rootName)
+        val source = MainFolder(treeUri, rootName, path)
+        val result = scanFolder(source, refresh = makeMain && same != null, onProgress = onProgress)
+        if (!select) return@withContext result
+        // Keep the old selection until the new root has actually been read.
+        if (!sourceStore.retain(treeUri)) return@withContext result.copy(temporaryGrant = true)
+        try {
+            sourceStore.set(source)
+        } catch (failure: Exception) {
+            if (same == null) sourceStore.release(treeUri)
+            throw failure
+        }
+        result
+    }
+
+    private suspend fun scanFolder(
+        source: MainFolder,
+        refresh: Boolean,
+        onProgress: (SourceImportProgress) -> Unit,
+    ): FolderImportResult {
+        val (treeUri, rootName, rootPath) = source
+        val rootId = DocumentsContract.getTreeDocumentId(treeUri)
+        val visitedFolders = hashSetOf(rootId)
+        val known = hashSetOf<String>()
+        val sizes = hashSetOf<Long>()
+        if (refresh) {
+            for (book in _books.value) {
+                val local = File(book.filePath)
+                if (book.contentHash.isNotBlank() && local.isFile) {
+                    sizes += local.length()
+                    known += book.contentHash
+                }
+            }
+        }
+        var unchanged = 0
         onProgress(SourceImportProgress(ImportPhase.SCANNING_FOLDER, label = rootName))
         val foldersSeen = linkedSetOf(rootPath)
         val addedIds = mutableListOf<String>()
@@ -120,8 +165,11 @@ class LibraryRepository(private val context: Context) {
             currentCoroutineContext().ensureActive()
             val folder = stack.removeLast()
             val children = try {
-                queryTreeChildren(treeUri, folder.documentId)
-            } catch (error: Throwable) {
+                queryTreeChildren(treeUri, folder.documentId, MAX_TREE_DOCUMENTS - visitedDocuments + 1)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (folder.depth == 0) error("Папка недоступна. Проверьте карту памяти или выберите папку заново через «Добавить».")
                 skipped++
                 if (firstError.isBlank()) firstError = error.message ?: "Не удалось прочитать папку ${folder.path}"
                 continue
@@ -137,12 +185,14 @@ class LibraryRepository(private val context: Context) {
                     ),
                 )
                 if (visitedDocuments > MAX_TREE_DOCUMENTS) {
+                    skipped++
                     if (firstError.isBlank()) firstError = "Остановлено после $MAX_TREE_DOCUMENTS объектов: папка слишком большая"
                     stack.clear()
                     break
                 }
                 val safeName = sanitizeFolderSegment(entry.name)
                 if (entry.mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    if (!visitedFolders.add(entry.documentId)) continue
                     if (folder.depth >= MAX_FOLDER_DEPTH) {
                         skipped++
                         if (firstError.isBlank()) firstError = "Слишком глубокая структура папок"
@@ -156,23 +206,42 @@ class LibraryRepository(private val context: Context) {
                 val format = detectFormat(entry.name) ?: detectMime(entry.mimeType) ?: continue
                 val documentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, entry.documentId)
                 try {
-                    val outcome = importBookInternal(documentUri, folder.path, forcedFormat = format, forcedName = entry.name)
+                    // On refresh, verify possible matches without staging another full PDF on
+                    // internal storage. A size or timestamp alone never identifies a book.
+                    if (refresh && known.isNotEmpty() && (entry.size == null || entry.size in sizes)) {
+                        if (hashDocument(documentUri) in known) {
+                            unchanged++
+                            continue
+                        }
+                    }
+                    val outcome = importBookInternal(
+                        documentUri, folder.path, forcedFormat = format, forcedName = entry.name,
+                        expectedBytes = entry.size,
+                    )
+                    if (refresh) {
+                        known += outcome.book.contentHash
+                        sizes += File(outcome.book.filePath).length()
+                    }
                     if (outcome.added) {
                         added++
                         addedIds += outcome.book.id
                     } else if (outcome.folderLinked) {
                         linkedExisting++
                     }
-                } catch (error: Throwable) {
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
                     skipped++
                     if (firstError.isBlank()) firstError = error.message ?: "Не удалось импортировать ${entry.name}"
                 }
             }
         }
 
-        registerFolders(foldersSeen)
+        currentCoroutineContext().ensureActive()
+        if (!refresh || added > 0 || linkedExisting > 0) registerFolders(foldersSeen)
         val representedFolderCount = foldersSeen.size
-        FolderImportResult(
+        return FolderImportResult(
+            unchanged = unchanged,
             added = added,
             linkedExisting = linkedExisting,
             skipped = skipped,
@@ -182,11 +251,26 @@ class LibraryRepository(private val context: Context) {
         )
     }
 
+    private suspend fun hashDocument(uri: Uri): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            val buffer = ByteArray(128 * 1024)
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+        } ?: error("Не удалось прочитать книгу")
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
     private suspend fun importBookInternal(
         uri: Uri,
         folderPath: String,
         forcedFormat: BookFormat? = null,
         forcedName: String? = null,
+        expectedBytes: Long? = null,
     ): ImportOutcome {
         val originalName = forcedName?.takeIf { it.isNotBlank() } ?: displayName(uri) ?: "book_${System.currentTimeMillis()}"
         val format = forcedFormat
@@ -199,6 +283,7 @@ class LibraryRepository(private val context: Context) {
                 originalName = originalName,
                 folderPath = folderPath,
                 format = format,
+                expectedBytes = expectedBytes,
             )
         } ?: error("Не удалось открыть выбранный файл")
     }
@@ -209,6 +294,7 @@ class LibraryRepository(private val context: Context) {
         folderPath: String,
         format: BookFormat,
         maxBytes: Long = Long.MAX_VALUE,
+        expectedBytes: Long? = null,
         onBytesCopied: (Int) -> Unit = {},
     ): ImportOutcome {
         val normalizedFolder = LibraryFolderTree.normalize(folderPath)
@@ -237,6 +323,10 @@ class LibraryRepository(private val context: Context) {
                     digest.update(buffer, 0, read)
                     output.write(buffer, 0, read)
                 }
+            }
+            currentCoroutineContext().ensureActive()
+            require(copied > 0 && (expectedBytes == null || copied == expectedBytes)) {
+                "Файл «$originalName» пуст или изменился во время чтения"
             }
             val hash = digest.digest().joinToString("") { "%02x".format(it) }
             val existing = _books.value.firstOrNull { stored ->
@@ -927,6 +1017,7 @@ class LibraryRepository(private val context: Context) {
         }
         _books.value = updatedBooks
         _folders.value = LibraryFolderTree.allFolders(updatedBooks, remainingExplicit)
+        sourceStore.remap(source, parent, deleted = true)
         persistSoon()
         persistFoldersSoon()
         return affected
@@ -1115,6 +1206,7 @@ class LibraryRepository(private val context: Context) {
         }
         _books.value = updatedBooks
         _folders.value = LibraryFolderTree.allFolders(updatedBooks, remappedExplicit)
+        sourceStore.remap(source, destination)
         persistSoon()
         persistFoldersSoon()
     }
@@ -1147,12 +1239,13 @@ class LibraryRepository(private val context: Context) {
         return "$stem — копия$extension"
     }
 
-    private fun queryTreeChildren(treeUri: Uri, parentDocumentId: String): List<TreeEntry> {
+    private fun queryTreeChildren(treeUri: Uri, parentDocumentId: String, limit: Int): List<TreeEntry> {
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocumentId)
         val projection = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,
             DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
         )
         return buildList {
             context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
@@ -1162,7 +1255,9 @@ class LibraryRepository(private val context: Context) {
                 require(idIndex >= 0 && nameIndex >= 0 && mimeIndex >= 0) {
                     "Провайдер файлов вернул неполные сведения о папке"
                 }
-                while (cursor.moveToNext()) {
+                val sizeIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                check(!cursor.extras.getBoolean(DocumentsContract.EXTRA_LOADING)) { "Папка ещё загружается" }
+                while (size < limit && cursor.moveToNext()) {
                     val id = cursor.getString(idIndex).orEmpty()
                     if (id.isBlank()) continue
                     add(
@@ -1170,6 +1265,7 @@ class LibraryRepository(private val context: Context) {
                             documentId = id,
                             name = cursor.getString(nameIndex).orEmpty().ifBlank { "Без имени" },
                             mimeType = cursor.getString(mimeIndex).orEmpty(),
+                            size = if (sizeIndex < 0 || cursor.isNull(sizeIndex)) null else cursor.getLong(sizeIndex).takeIf { it > 0 },
                         ),
                     )
                 }
@@ -1284,18 +1380,14 @@ class LibraryRepository(private val context: Context) {
         }
     }
 
+    @Synchronized
     private fun saveFolders(items: List<String>) {
+        if (items !== _folders.value) return
         runCatching {
             val normalized = LibraryFolderTree.allFolders(_books.value, items)
             val array = JSONArray()
             normalized.forEach(array::put)
-            val tmp = File(foldersFile.parentFile, "library-folders.json.tmp")
-            tmp.writeText(array.toString())
-            if (foldersFile.exists() && !foldersFile.delete()) return@runCatching
-            if (!tmp.renameTo(foldersFile)) {
-                foldersFile.writeText(tmp.readText())
-                tmp.delete()
-            }
+            writeLibraryFile(foldersFile, array.toString())
         }
     }
 
@@ -1318,7 +1410,9 @@ class LibraryRepository(private val context: Context) {
         }
     }
 
+    @Synchronized
     private fun saveLibrary(items: List<BookRecord>) {
+        if (items !== _books.value) return
         runCatching {
             val array = JSONArray()
             items.forEach { book ->
@@ -1357,13 +1451,7 @@ class LibraryRepository(private val context: Context) {
                         .put("addedAt", book.addedAt)
                 )
             }
-            val tmp = File(libraryFile.parentFile, "library.json.tmp")
-            tmp.writeText(array.toString())
-            if (libraryFile.exists() && !libraryFile.delete()) return@runCatching
-            if (!tmp.renameTo(libraryFile)) {
-                libraryFile.writeText(tmp.readText())
-                tmp.delete()
-            }
+            writeLibraryFile(libraryFile, array.toString())
         }
     }
 

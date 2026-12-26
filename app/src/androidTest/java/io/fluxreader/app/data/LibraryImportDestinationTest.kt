@@ -66,7 +66,8 @@ class LibraryImportDestinationTest {
     }
 
     @Test fun importedDirectoryKeepsItsRootAndSubfoldersInsideTheDestination() = runBlocking {
-        val repository = LibraryRepository(isolatedContext())
+        val isolated = isolatedContext()
+        val repository = LibraryRepository(isolated)
         val uri = DocumentsContract.buildTreeDocumentUri("io.fluxreader.app.test.librarydocuments", "root")
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         context.startActivity(Intent().setComponent(ComponentName("io.fluxreader.app.test",
@@ -78,6 +79,31 @@ class LibraryImportDestinationTest {
         val result = repository.importFolder(uri, "Книги/Фэнтези")
         assertEquals(result.toString(), 2, result.added)
         assertEquals(0, result.skipped)
+        assertFalse(result.temporaryGrant)
+        assertEquals("Книги/Фэнтези/Каталог", repository.mainFolder.value?.destination)
+        val book = repository.books.value.first()
+        repository.updateReaderPosition(book.id, 0, 1, 0, 0.5f)
+        repository.flushPendingPositions()
+        // The checkpoint is written on an IO dispatcher, outside the UI thread.
+        val deadline = android.os.SystemClock.elapsedRealtime() + 5000
+        while (android.os.SystemClock.elapsedRealtime() < deadline) {
+            if (File(isolated.filesDir, "library.json").takeIf { it.isFile }?.readText()?.contains("\"progress\":0.5") == true) break
+            Thread.sleep(25)
+        }
+        val reloaded = LibraryRepository(isolated)
+        val before = reloaded.books.value.associateBy { it.id }
+        assertEquals(0.5f, before.getValue(book.id).progress)
+        val again = reloaded.refreshMainFolder()
+        assertEquals(2, again.unchanged)
+        assertEquals(0, again.added)
+        assertEquals(before, reloaded.books.value.associateBy { it.id })
+        reloaded.renameFolder("Книги/Фэнтези", "Сказки")
+        assertEquals("Книги/Сказки/Каталог", reloaded.mainFolder.value?.destination)
+        assertEquals(2, reloaded.refreshMainFolder().unchanged)
+        reloaded.forgetMainFolder()
+        assertNull(LibraryRepository(isolated).mainFolder.value)
+        assertTrue(runCatching { reloaded.refreshMainFolder() }.isFailure)
+        assertEquals(2, File(isolated.filesDir, "books").listFiles()!!.size)
         assertEquals(setOf("Книги/Фэнтези/Каталог", "Книги/Фэнтези/Каталог/Серия"),
             repository.books.value.flatMap { it.folderPaths }.toSet())
         assertTrue(LibraryFolderTree.directBooks(repository.books.value, "").isEmpty())

@@ -381,7 +381,10 @@ echo "✅ buttons / edge taps / horizontal swipes share the same page controller
 grep -q 'LibraryViewMode.COMPACT' app/src/main/java/io/fluxreader/app/ui/LibraryScreen.kt
 grep -q 'private fun CompactBookCard' app/src/main/java/io/fluxreader/app/ui/LibraryScreen.kt
 grep -q 'SettingsSection.APPEARANCE' app/src/main/java/io/fluxreader/app/ui/SettingsScreen.kt
-grep -q 'Text("Библиотека", fontWeight = FontWeight.SemiBold)' app/src/main/java/io/fluxreader/app/ui/LibraryScreen.kt
+grep -Fq 'Text("Библиотека", fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)' app/src/main/java/io/fluxreader/app/ui/LibraryScreen.kt
+grep -Fq 'onRefreshMainFolder = viewModel::refreshMainFolder' app/src/main/java/io/fluxreader/app/ui/FluxReaderApp.kt
+grep -Fq 'takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION)' app/src/main/java/io/fluxreader/app/data/MainFolder.kt
+grep -Fq 'linkedFolderRefreshesWithOneTap' app/src/androidTest/java/io/fluxreader/app/ui/LibraryContextMenuTest.kt
 grep -q 'compactFiltersExpanded' app/src/main/java/io/fluxreader/app/ui/LibraryScreen.kt
 grep -q 'DropdownMenu(' app/src/main/java/io/fluxreader/app/ui/ReaderScreen.kt
 grep -q 'private val FluxShapes = Shapes' app/src/main/java/io/fluxreader/app/ui/FluxTheme.kt

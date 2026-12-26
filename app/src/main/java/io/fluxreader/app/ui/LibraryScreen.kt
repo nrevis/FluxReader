@@ -46,6 +46,7 @@ import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Search
@@ -130,6 +131,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import io.fluxreader.app.data.BookMetadata
 import io.fluxreader.app.data.BookRecord
 import io.fluxreader.app.data.LibraryGroupMode
+import io.fluxreader.app.data.MainFolder
 import io.fluxreader.app.data.LibraryCoverCache
 import io.fluxreader.app.data.LibrarySearchIndex
 import io.fluxreader.app.data.LibraryFolderTree
@@ -144,6 +146,16 @@ import io.fluxreader.app.ImportUiState
 import io.fluxreader.app.audio.AudiobookState
 import io.fluxreader.app.audio.AudiobookEntry
 import io.fluxreader.app.audio.AudiobookFormatPolicy
+
+internal fun libraryBookCount(count: Int): String {
+    val noun = when {
+        count % 100 in 11..14 -> "книг"
+        count % 10 == 1 -> "книга"
+        count % 10 in 2..4 -> "книги"
+        else -> "книг"
+    }
+    return "$count $noun"
+}
 
 private enum class TransferMode { COPY, MOVE }
 private enum class WastelandLibraryFilter { ALL, BOOKS, PDF, TXT, AUDIO }
@@ -176,6 +188,10 @@ fun LibraryScreen(
     onCancelImport: () -> Unit,
     onImport: (List<Uri>, String) -> Unit,
     onImportFolder: (Uri, String) -> Unit,
+    mainFolder: MainFolder? = null,
+    onRefreshMainFolder: () -> Unit = {},
+    onSetMainFolder: (Uri, String) -> Unit = onImportFolder,
+    onForgetMainFolder: () -> Unit = {},
     onOpen: (String) -> Unit,
     onSpeed: (String) -> Unit,
     onDelete: (String) -> Unit,
@@ -200,7 +216,7 @@ fun LibraryScreen(
     onSettings: () -> Unit,
     onUpdateSettings: ((ReaderSettings) -> ReaderSettings) -> Unit,
 ) {
-    var query by remember { mutableStateOf("") }
+    var query by rememberSaveable { mutableStateOf("") }
     val searchFocusRequester = remember { FocusRequester() }
     var wastelandFilterName by rememberSaveable { mutableStateOf(WastelandLibraryFilter.ALL.name) }
     val wastelandFilter = runCatching { WastelandLibraryFilter.valueOf(wastelandFilterName) }.getOrDefault(WastelandLibraryFilter.ALL)
@@ -208,11 +224,12 @@ fun LibraryScreen(
     val libraryKeyboardController = LocalSoftwareKeyboardController.current
     var selectedGroup by remember { mutableStateOf("") }
     // The folder is owned and persisted by AppViewModel; never reset it when LibraryScreen leaves Composition.
-    var compactFiltersExpanded by remember { mutableStateOf(false) }
+    var compactFiltersExpanded by rememberSaveable { mutableStateOf(false) }
     var editingBook by remember { mutableStateOf<BookRecord?>(null) }
     var managingBook by remember { mutableStateOf<BookRecord?>(null) }
     var managingFolder by remember { mutableStateOf<String?>(null) }
     var importChooserVisible by rememberSaveable { mutableStateOf(false) }
+    var folderManagerVisible by rememberSaveable { mutableStateOf(false) }
     var wastelandSearchRequested by remember { mutableStateOf(false) }
     var createFolderParent by remember { mutableStateOf<String?>(null) }
     var renameFolderPath by remember { mutableStateOf<String?>(null) }
@@ -248,6 +265,9 @@ fun LibraryScreen(
     }
     val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) onImportFolder(uri, pendingImportFolder)
+    }
+    val mainFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) onSetMainFolder(uri, pendingImportFolder)
     }
     val coverPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val book = editingBook
@@ -384,18 +404,74 @@ fun LibraryScreen(
         }
     }
 
+    val refreshButton: @Composable () -> Unit = {
+        IconButton(
+            enabled = !importState.active,
+            onClick = {
+                if (mainFolder == null) folderManagerVisible = true else onRefreshMainFolder()
+            },
+        ) {
+            Icon(
+                Icons.Default.Refresh,
+                contentDescription = if (mainFolder == null) "Выбрать основную папку" else "Обновить папку ${mainFolder.name}",
+                tint = if (LocalFluxThemeMode.current.isExperimentalChrome) LocalExperimentalColors.current.accent
+                    else MaterialTheme.colorScheme.primary,
+            )
+        }
+    }
+
+    if (folderManagerVisible) {
+        AlertDialog(
+            onDismissRequest = { folderManagerVisible = false },
+            title = { Text("Основная папка") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (mainFolder != null) {
+                        Text(mainFolder.name, fontWeight = FontWeight.Bold)
+                        Text("В библиотеке · ${mainFolder.destination}", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Text("Выберите папку с книгами на устройстве или SD-карте. Кнопка ↻ проверит её и подпапки. " +
+                        "Новые книги копируются в приложение. Оригиналы, закладки и уже добавленные книги сохраняются.")
+                    if (mainFolder != null) {
+                        LibraryActionButton(Icons.Default.Refresh, "Обновить", "Найти новые книги", enabled = !importState.active) {
+                            folderManagerVisible = false
+                            onRefreshMainFolder()
+                        }
+                    }
+                    LibraryActionButton(
+                        Icons.Default.FolderOpen,
+                        if (mainFolder == null) "Выбрать папку" else "Выбрать заново",
+                        if (mainFolder == null) "Включая подпапки" else "Сменить папку или восстановить доступ",
+                        enabled = !importState.active,
+                    ) {
+                        folderManagerVisible = false
+                        pendingImportFolder = mainFolder?.let { LibraryFolderTree.parent(it.destination) } ?: destinationFolder
+                        mainFolderPicker.launch(mainFolder?.tree)
+                    }
+                    if (mainFolder != null) {
+                        LibraryActionButton(Icons.Default.Close, "Отключить", "Книги останутся в приложении", enabled = !importState.active) {
+                            folderManagerVisible = false
+                            onForgetMainFolder()
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { folderManagerVisible = false }) { Text("Закрыть") } },
+        )
+    }
+
     if (importChooserVisible) {
         AlertDialog(
             onDismissRequest = { importChooserVisible = false },
             title = { Text("Добавить") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     LibraryActionButton(Icons.AutoMirrored.Filled.InsertDriveFile, "Книги", "EPUB, FB2, PDF или TXT") {
                         importChooserVisible = false
                         pendingImportFolder = destinationFolder
                         importPicker.launch(arrayOf("*/*"))
                     }
-                    LibraryActionButton(Icons.Default.FolderZip, "Архив ZIP", "Импорт всех поддерживаемых книг внутри") {
+                    LibraryActionButton(Icons.Default.FolderZip, "Архив ZIP", "Книги из архива") {
                         importChooserVisible = false
                         pendingImportFolder = destinationFolder
                         archivePicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
@@ -405,10 +481,16 @@ fun LibraryScreen(
                         pendingImportFolder = destinationFolder
                         audioPicker.launch(arrayOf("audio/*", "application/octet-stream"))
                     }
-                    LibraryActionButton(Icons.Default.FolderOpen, "Папка", "Импорт с подпапками") {
+                    LibraryActionButton(Icons.Default.FolderOpen, "Папка",
+                        if (mainFolder == null) "Запомнить для обновлений" else "Импорт с подпапками",
+                    ) {
                         importChooserVisible = false
                         pendingImportFolder = destinationFolder
                         folderPicker.launch(null)
+                    }
+                    LibraryActionButton(Icons.Default.Refresh, "Основная папка", mainFolder?.name ?: "Настроить обновление") {
+                        importChooserVisible = false
+                        folderManagerVisible = true
                     }
                     LibraryActionButton(
                         Icons.Default.CreateNewFolder,
@@ -651,6 +733,7 @@ fun LibraryScreen(
                             Icon(Icons.Default.Close, contentDescription = "Закончить выделение", tint = LocalFluxThemeMode.current.chromeText)
                         }
                     } else {
+                        refreshButton()
                         IconButton(onClick = {
                             onUpdateSettings { current ->
                                 current.copy(
@@ -708,9 +791,9 @@ fun LibraryScreen(
                             Text("Выбрано: $selectedCount", fontWeight = FontWeight.SemiBold)
                         } else {
                             Column {
-                                Text("Библиотека", fontWeight = FontWeight.SemiBold)
+                                Text("Библиотека", fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(
-                                    "${books.size} книг",
+                                    libraryBookCount(books.size),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -724,6 +807,7 @@ fun LibraryScreen(
                                 Icon(Icons.Default.Close, contentDescription = "Закончить выделение")
                             }
                         } else {
+                            refreshButton()
                             if (canUndoLibraryOperation) {
                                 IconButton(onClick = onUndoLibraryOperation) {
                                     Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Отменить последнее перемещение книг")
@@ -1209,7 +1293,7 @@ private fun LibraryActionButton(
                     supporting,
                     style = MaterialTheme.typography.labelSmall,
                     color = if (destructive) actionColor.copy(alpha = 0.82f) else MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -1800,7 +1884,7 @@ private fun FolderTile(
                 color = if (themed) LocalFluxThemeMode.current.chromeText else MaterialTheme.colorScheme.onSurface,
                 style = if (compact) MaterialTheme.typography.labelMedium else MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.SemiBold)
-            Text("${folder.bookCount} книг", style = MaterialTheme.typography.labelSmall,
+            Text(libraryBookCount(folder.bookCount), style = MaterialTheme.typography.labelSmall,
                 color = if (themed) LocalFluxThemeMode.current.chromeAccent else MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
@@ -1889,7 +1973,7 @@ private fun FolderRow(folder: LibraryFolderSummary, selected: Boolean, onClick: 
                     Text(folder.name, style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold, color = LocalFluxThemeMode.current.chromeText,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text("${folder.bookCount} книг", style = MaterialTheme.typography.labelMedium,
+                    Text(libraryBookCount(folder.bookCount), style = MaterialTheme.typography.labelMedium,
                         color = LocalFluxThemeMode.current.chromeAccent)
                 }
                 IconButton(onClick = onManage) {
@@ -1929,7 +2013,7 @@ private fun FolderRow(folder: LibraryFolderSummary, selected: Boolean, onClick: 
             }
             Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                 Text(folder.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text("${folder.bookCount} книг", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(libraryBookCount(folder.bookCount), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             IconButton(onClick = onManage) {
                 Icon(Icons.Default.MoreVert, contentDescription = "Действия с папкой", tint = MaterialTheme.colorScheme.onSurfaceVariant)

@@ -32,6 +32,7 @@ fun FluxReaderApp(viewModel: AppViewModel) {
     val books by viewModel.books.collectAsState()
     val audiobooks by viewModel.audiobooks.collectAsState()
     val folders by viewModel.folders.collectAsState()
+    val mainFolder by viewModel.mainFolder.collectAsState()
     val libraryFolder by viewModel.libraryFolder.collectAsState()
     val settings by viewModel.settings.collectAsState()
     val reader by viewModel.reader.collectAsState()
@@ -77,6 +78,10 @@ fun FluxReaderApp(viewModel: AppViewModel) {
                     onCancelImport = viewModel::cancelImport,
                     onImport = viewModel::importBooks,
                     onImportFolder = viewModel::importFolder,
+                    mainFolder = mainFolder,
+                    onRefreshMainFolder = viewModel::refreshMainFolder,
+                    onSetMainFolder = viewModel::setMainFolder,
+                    onForgetMainFolder = viewModel::forgetMainFolder,
                     onOpen = viewModel::openBook,
                     onSpeed = viewModel::openSpeed,
                     onDelete = viewModel::deleteBook,
